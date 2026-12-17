@@ -16,8 +16,9 @@ const INITIALIZED_KEY = '@splitbill/initialized';
  * Local-only demo credentials. Real phone/OTP auth needs a backend, so this app
  * ships with one pre-seeded account that can be used to explore every feature.
  */
-export const DEMO_PHONE = '+79990000001';
+export const DEMO_LOGIN = 'anya';
 export const DEMO_PASSWORD = 'splitly';
+export const DEMO_PHONE = '+79990000001';
 export const DEMO_PHONE_DISPLAY = '+7 999 000-00-01';
 export const DEMO_USERNAME = 'anya';
 
@@ -101,6 +102,8 @@ export type Profile = {
   avatarUri?: string;
   /** Unique handle used to find the person, stored without the leading @. */
   username?: string;
+  /** Unique sign-in name, separate from the public @username. */
+  login?: string;
   /** Normalized phone number, e.g. +79990000001. */
   phone?: string;
   passwordHash?: string;
@@ -168,6 +171,12 @@ export const normalizeUsername = (value: string) =>
 export const isValidUsername = (value: string) =>
   /^[a-z0-9_]{3,20}$/.test(normalizeUsername(value));
 
+export const normalizeLogin = (value: string) =>
+  value.trim().toLocaleLowerCase('en-US');
+
+export const isValidLogin = (value: string) =>
+  /^[a-z0-9_]{3,30}$/.test(normalizeLogin(value));
+
 export const displayUsername = (value?: string) =>
   value ? `@${normalizeUsername(value)}` : '';
 
@@ -215,16 +224,10 @@ export const verifyPassword = async (profile: Profile, password: string) => {
 };
 
 export const findProfileByLogin = (profiles: Profile[], login: string) => {
-  const raw = login.trim();
-  if (!raw) return undefined;
-  const phone = normalizePhone(raw);
-  if (phone && phone.length >= 11) {
-    const byPhone = profiles.find((profile) => profile.phone === phone);
-    if (byPhone) return byPhone;
-  }
-  const username = normalizeUsername(raw);
+  const normalized = normalizeLogin(login);
+  if (!normalized) return undefined;
   return profiles.find(
-    (profile) => profile.username && normalizeUsername(profile.username) === username,
+    (profile) => profile.login && normalizeLogin(profile.login) === normalized,
   );
 };
 
@@ -412,6 +415,7 @@ const createSeed = async (): Promise<Omit<Bootstrap, 'initialized'>> => {
       id: 'profile-anya',
       name: 'Аня',
       username: DEMO_USERNAME,
+      login: DEMO_LOGIN,
       phone: DEMO_PHONE,
       passwordHash,
       passwordSalt,
@@ -608,10 +612,34 @@ export const loadBootstrap = async (): Promise<Bootstrap> => {
     }
   }
 
-  const resolvedSession =
-    sessionProfileId && profiles.some((profile) => profile.id === sessionProfileId)
-      ? sessionProfileId
-      : null;
+  // Sign-in uses a separate login. Existing local accounts with a password get
+  // their old username as a login so they can keep signing in after the update.
+  const takenLogins = new Set(
+    profiles
+      .map((profile) => profile.login)
+      .filter((login): login is string => Boolean(login))
+      .map((login) => normalizeLogin(login)),
+  );
+  profiles.forEach((profile) => {
+    if (!profile.login && profile.passwordHash) {
+      const base = normalizeUsername(profile.username ?? '');
+      let candidate = isValidLogin(base) && !takenLogins.has(base) ? base : '';
+      if (!candidate) {
+        const suffix =
+          profile.id.replace(/[^a-z0-9]/gi, '').slice(-6).toLocaleLowerCase('en-US') || 'user';
+        const stem = base.slice(0, 20) || 'user';
+        candidate = `${stem}_${suffix}`.slice(0, 30);
+        let index = 1;
+        while (!isValidLogin(candidate) || takenLogins.has(candidate)) {
+          candidate = `${stem.slice(0, 24)}_${suffix}${index}`.slice(0, 30);
+          index += 1;
+        }
+      }
+      profile.login = candidate;
+      takenLogins.add(candidate);
+      changed = true;
+    }
+  });
 
   if (changed || !initialized) {
     await writeJson(PROFILES_KEY, profiles);
@@ -620,15 +648,17 @@ export const loadBootstrap = async (): Promise<Bootstrap> => {
   if (detailsChanged) {
     await writeJson(DETAILS_KEY, migratedDetails);
   }
+  // Sessions are no longer restored: the user signs in on every app launch.
+  if (sessionProfileId) await AsyncStorage.removeItem(SESSION_KEY);
 
   return {
     trips,
     details: migratedDetails,
     profiles,
-    currentProfileId: resolvedSession,
+    currentProfileId: null,
     initialized: true,
     demoAvailable: profiles.some(
-      (profile) => profile.phone === DEMO_PHONE && Boolean(profile.passwordHash),
+      (profile) => normalizeLogin(profile.login ?? '') === DEMO_LOGIN && Boolean(profile.passwordHash),
     ),
   };
 };
@@ -640,31 +670,20 @@ export const loadCachedState = async (): Promise<{
   profiles: Profile[];
   currentProfileId: string | null;
 }> => {
-  const [trips, details, profiles, sessionProfileId] = await Promise.all([
+  const [trips, details, profiles] = await Promise.all([
     readJson<Trip[]>(TRIPS_KEY, []),
     readJson<AllDetails>(DETAILS_KEY, {}),
     readJson<Profile[]>(PROFILES_KEY, []),
-    AsyncStorage.getItem(SESSION_KEY),
   ]);
 
   return {
     trips,
     details,
     profiles,
-    currentProfileId:
-      sessionProfileId && profiles.some((profile) => profile.id === sessionProfileId)
-        ? sessionProfileId
-        : null,
+    currentProfileId: null,
   };
 };
 
 export const saveTrips = (trips: Trip[]) => writeJson(TRIPS_KEY, trips);
 export const saveAllDetails = (details: AllDetails) => writeJson(DETAILS_KEY, details);
 export const saveProfiles = (profiles: Profile[]) => writeJson(PROFILES_KEY, profiles);
-export const saveSession = (id: string | null) =>
-  id
-    ? AsyncStorage.setItem(SESSION_KEY, id)
-    : AsyncStorage.removeItem(SESSION_KEY);
-
-/** Kept for old imports; the session key is the only source of truth now. */
-export const saveCurrentProfileId = saveSession;

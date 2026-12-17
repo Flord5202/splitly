@@ -15,7 +15,15 @@ import { IconButton } from '@/components/ui/icon-button';
 import { PrimaryButton } from '@/components/ui/primary-button';
 import { TextField } from '@/components/ui/text-field';
 import { Fonts, Radii, type PaletteType } from '@/constants/theme';
-import { DEMO_PASSWORD, DEMO_PHONE, DEMO_PHONE_DISPLAY } from '@/data/storage';
+import {
+  DEMO_LOGIN,
+  DEMO_PASSWORD,
+  displayUsername,
+  isValidLogin,
+  isValidUsername,
+  normalizeLogin,
+  normalizeUsername,
+} from '@/data/storage';
 import { useAppStore } from '@/store/app-store';
 import { useTheme, useThemedStyles } from '@/theme/theme-provider';
 
@@ -25,70 +33,180 @@ export function AuthScreen() {
   const insets = useSafeAreaInsets();
   const { isDark, toggle } = useTheme();
   const { palette, styles } = useThemedStyles(createStyles);
-  const { signIn, signUp, hasDemoAccount, cloudMode, onboardCloud } = useAppStore();
+  const {
+    signIn,
+    signUp,
+    migrateLegacyAccount,
+    hasDemoAccount,
+    cloudMode,
+    legacyAccount,
+  } = useAppStore();
 
   const [mode, setMode] = useState<Mode>('signin');
+  const [legacyOpen, setLegacyOpen] = useState(true);
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
-  const [phone, setPhone] = useState('');
+  const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const legacyMode = cloudMode && legacyAccount !== null && legacyOpen;
+
   const switchMode = (next: Mode) => {
     setMode(next);
+    setLegacyOpen(false);
     setError('');
+    setLogin('');
     setPassword('');
     setConfirmPassword('');
   };
 
-  const submit = async () => {
+  const clearError = () => {
+    if (error) setError('');
+  };
+
+  const submitSignIn = async () => {
     if (busy) return;
     setError('');
-
-    if (cloudMode) {
-      setBusy(true);
-      try {
-        const result = await onboardCloud(name, username);
-        if (!result.ok) setError(result.error);
-      } finally {
-        setBusy(false);
-      }
+    if (!login.trim()) {
+      setError('Введите логин.');
       return;
     }
+    if (!password) {
+      setError('Введите пароль.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await signIn(login, password);
+      if (!result.ok) setError(result.error);
+    } finally {
+      setBusy(false);
+    }
+  };
 
-    if (mode === 'signup' && password !== confirmPassword) {
+  const submitSignUp = async () => {
+    if (busy) return;
+    setError('');
+    const trimmedName = name.trim();
+    const normalizedUsername = normalizeUsername(username);
+    const normalizedLogin = normalizeLogin(login);
+
+    if (trimmedName.length < 2) {
+      setError('Введите имя — хотя бы два символа.');
+      return;
+    }
+    if (trimmedName.length > 60) {
+      setError('Имя слишком длинное — до 60 символов.');
+      return;
+    }
+    if (!isValidLogin(normalizedLogin)) {
+      setError('Логин: 3–30 символов, латиница, цифры и «_».');
+      return;
+    }
+    if (!isValidUsername(normalizedUsername)) {
+      setError('Username: 3–20 символов, латиница, цифры и «_».');
+      return;
+    }
+    if (password.length < 6) {
+      setError('Пароль должен быть не короче 6 символов.');
+      return;
+    }
+    if (password !== confirmPassword) {
       setError('Пароли не совпадают.');
       return;
     }
 
     setBusy(true);
     try {
-      const result =
-        mode === 'signin'
-          ? await signIn(username || phone, password)
-          : await signUp({ name, username, phone, password });
+      const result = await signUp({
+        name: trimmedName,
+        username: normalizedUsername,
+        login: normalizedLogin,
+        password,
+      });
       if (!result.ok) setError(result.error);
     } finally {
       setBusy(false);
     }
   };
 
-  const loginDemo = async () => {
+  const submitLegacy = async () => {
     if (busy) return;
     setError('');
-    setMode('signin');
-    setUsername(DEMO_PHONE);
-    setPassword(DEMO_PASSWORD);
+    const normalizedLogin = normalizeLogin(login);
+    if (!isValidLogin(normalizedLogin)) {
+      setError('Логин: 3–30 символов, латиница, цифры и «_».');
+      return;
+    }
+    if (password.length < 6) {
+      setError('Пароль должен быть не короче 6 символов.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Пароли не совпадают.');
+      return;
+    }
+
     setBusy(true);
     try {
-      const result = await signIn(DEMO_PHONE, DEMO_PASSWORD);
+      const result = await migrateLegacyAccount(normalizedLogin, password);
       if (!result.ok) setError(result.error);
     } finally {
       setBusy(false);
     }
   };
+
+  const submit = async () => {
+    if (legacyMode) {
+      await submitLegacy();
+    } else if (mode === 'signin') {
+      await submitSignIn();
+    } else {
+      await submitSignUp();
+    }
+  };
+
+  const loginDemo = async () => {
+    if (busy) return;
+    setError('');
+    setLegacyOpen(false);
+    setMode('signin');
+    setLogin(DEMO_LOGIN);
+    setPassword(DEMO_PASSWORD);
+    setBusy(true);
+    try {
+      const result = await signIn(DEMO_LOGIN, DEMO_PASSWORD);
+      if (!result.ok) setError(result.error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const heroTitle = legacyMode
+    ? 'Сохраните аккаунт'
+    : mode === 'signup'
+      ? 'Привет, Splitly'
+      : 'С возвращением';
+
+  const heroSubtitle = legacyMode
+    ? 'На этом устройстве остался старый аккаунт без логина и пароля. Придумайте их — поездки, друзья и заявки сохранятся.'
+    : mode === 'signup'
+      ? cloudMode
+        ? 'Создайте аккаунт с логином и паролем — поездки будут синхронизироваться между устройствами, а друзья найдут вас по @username.'
+        : 'Создайте аккаунт с логином и паролем — и приглашайте друзей по @username.'
+      : 'Войдите по логину и паролю, чтобы вернуться к поездкам, друзьям и расчётам.';
+
+  const errorBox = error ? (
+    <View style={styles.errorBox}>
+      <Ionicons name="alert-circle" size={16} color={palette.coral} />
+      <AppText variant="small" color={palette.coral} style={styles.errorText}>
+        {error}
+      </AppText>
+    </View>
+  ) : null;
 
   return (
     <KeyboardAvoidingView
@@ -132,176 +250,254 @@ export function AuthScreen() {
               </AppText>
             </View>
             <AppText variant="display" style={styles.heroTitle}>
-              {cloudMode || mode === 'signup' ? 'Привет, Splitly' : 'С возвращением'}
+              {heroTitle}
             </AppText>
             <AppText variant="body" color={palette.muted} style={styles.heroSubtitle}>
-              {cloudMode
-                ? 'Придумайте имя и @username — поездки будут синхронизироваться между устройствами, а друзья найдут вас по нику.'
-                : mode === 'signin'
-                  ? 'Войдите, чтобы вернуться к поездкам, друзьям и расчётам.'
-                  : 'Создайте аккаунт — и приглашайте друзей по @username.'}
+              {heroSubtitle}
             </AppText>
           </View>
 
-          {cloudMode ? (
+          {legacyMode && legacyAccount ? (
             <View style={styles.formCard}>
-              <TextField
-                label="Имя"
-                placeholder="Как вас зовут"
-                value={name}
-                onChangeText={(value) => {
-                  setName(value);
-                  if (error) setError('');
-                }}
-                autoCapitalize="words"
-                autoComplete="name"
-              />
-              <TextField
-                label="Username"
-                placeholder="anya_travels"
-                value={username}
-                onChangeText={(value) => {
-                  setUsername(value.replace(/^@+/, '').toLocaleLowerCase('en-US'));
-                  if (error) setError('');
-                }}
-                autoCapitalize="none"
-                autoCorrect={false}
-                hint="3–20 символов: латиница, цифры и «_». Друзья найдут вас по @username."
-                onSubmitEditing={() => void submit()}
-                returnKeyType="go"
-              />
-
-              {error ? (
-                <View style={styles.errorBox}>
-                  <Ionicons name="alert-circle" size={16} color={palette.coral} />
-                  <AppText variant="small" color={palette.coral} style={styles.errorText}>
-                    {error}
+              <View style={styles.legacyCard}>
+                <View style={styles.legacyIcon}>
+                  <Ionicons name="person-outline" size={20} color={palette.onAccent} />
+                </View>
+                <View style={styles.legacyText}>
+                  <AppText variant="bodyStrong" numberOfLines={1}>
+                    {legacyAccount.name}
+                  </AppText>
+                  <AppText variant="caption" color={palette.muted} numberOfLines={1}>
+                    {displayUsername(legacyAccount.username) || 'без username'} · старый
+                    аккаунт
                   </AppText>
                 </View>
-              ) : null}
-
-              <PrimaryButton
-                label={busy ? 'Создаём профиль…' : 'Начать пользоваться'}
-                icon="sparkles-outline"
-                variant="lime"
-                disabled={busy}
-                onPress={() => void submit()}
-              />
-
-              <View style={styles.cloudNote}>
-                <Ionicons name="cloud-done-outline" size={15} color={palette.green} />
-                <AppText variant="caption" color={palette.muted} style={styles.localNoteText}>
-                  Поездки, друзья и траты синхронизируются между устройствами. Аккаунт
-                  создаётся автоматически и привязан к этому устройству — вход по email
-                  добавим позже.
-                </AppText>
               </View>
-            </View>
-          ) : (
-          <View style={styles.formCard}>
-            {mode === 'signup' ? (
-              <>
-                <TextField
-                  label="Имя"
-                  placeholder="Как вас зовут"
-                  value={name}
-                  onChangeText={setName}
-                  autoCapitalize="words"
-                  autoComplete="name"
-                />
-                <TextField
-                  label="Username"
-                  placeholder="anya_travels"
-                  value={username}
-                  onChangeText={(value) =>
-                    setUsername(value.replace(/^@+/, '').toLocaleLowerCase('en-US'))
-                  }
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  hint="3–20 символов: латиница, цифры и «_». Друзья найдут вас по @username."
-                />
-                <TextField
-                  label="Телефон"
-                  placeholder="+7 999 000-00-00"
-                  value={phone}
-                  onChangeText={setPhone}
-                  keyboardType="phone-pad"
-                  autoComplete="tel"
-                />
-              </>
-            ) : (
+
               <TextField
-                label="Телефон или @username"
-                placeholder="+7 999 000-00-00"
-                value={username}
-                onChangeText={setUsername}
+                label="Логин"
+                placeholder="anya"
+                value={login}
+                onChangeText={(value) => {
+                  setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
+                  clearError();
+                }}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="username"
+                hint="3–30 символов: латиница, цифры и «_». Логин нужен только для входа."
               />
-            )}
-
-            <TextField
-              label="Пароль"
-              placeholder="Минимум 6 символов"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-              autoCapitalize="none"
-              autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
-              onSubmitEditing={() => void submit()}
-              returnKeyType="go"
-            />
-
-            {mode === 'signup' ? (
+              <TextField
+                label="Пароль"
+                placeholder="Минимум 6 символов"
+                value={password}
+                onChangeText={(value) => {
+                  setPassword(value);
+                  clearError();
+                }}
+                secureTextEntry
+                autoCapitalize="none"
+                autoComplete="new-password"
+              />
               <TextField
                 label="Повторите пароль"
                 placeholder="Ещё раз"
                 value={confirmPassword}
-                onChangeText={setConfirmPassword}
+                onChangeText={(value) => {
+                  setConfirmPassword(value);
+                  clearError();
+                }}
                 secureTextEntry
                 autoCapitalize="none"
                 autoComplete="new-password"
                 onSubmitEditing={() => void submit()}
                 returnKeyType="go"
               />
-            ) : null}
 
-            {error ? (
-              <View style={styles.errorBox}>
-                <Ionicons name="alert-circle" size={16} color={palette.coral} />
-                <AppText variant="small" color={palette.coral} style={styles.errorText}>
-                  {error}
+              {errorBox}
+
+              <PrimaryButton
+                label={busy ? 'Сохраняем…' : 'Сохранить и войти'}
+                icon="shield-checkmark-outline"
+                variant="lime"
+                disabled={busy}
+                onPress={() => void submit()}
+              />
+
+              <Pressable
+                onPress={() => {
+                  setLegacyOpen(false);
+                  setMode('signin');
+                  setError('');
+                  setLogin('');
+                  setPassword('');
+                  setConfirmPassword('');
+                }}
+                style={({ pressed }) => [styles.modeLink, pressed && { opacity: 0.65 }]}>
+                <AppText variant="smallStrong">
+                  Войти в другой аккаунт или зарегистрироваться
+                </AppText>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.formCard}>
+              {mode === 'signup' ? (
+                <>
+                  <TextField
+                    label="Имя"
+                    placeholder="Как вас зовут"
+                    value={name}
+                    onChangeText={(value) => {
+                      setName(value);
+                      clearError();
+                    }}
+                    autoCapitalize="words"
+                    autoComplete="name"
+                  />
+                  <TextField
+                    label="Username"
+                    placeholder="anya_travels"
+                    value={username}
+                    onChangeText={(value) => {
+                      setUsername(value.replace(/^@+/, '').toLocaleLowerCase('en-US'));
+                      clearError();
+                    }}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    hint="3–20 символов: латиница, цифры и «_». Друзья найдут вас по @username."
+                  />
+                  <TextField
+                    label="Логин"
+                    placeholder="anya"
+                    value={login}
+                    onChangeText={(value) => {
+                      setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
+                      clearError();
+                    }}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    autoComplete="username"
+                    hint="Для входа. 3–30 символов: латиница, цифры и «_». Это не @username — логин видите только вы."
+                  />
+                </>
+              ) : (
+                <TextField
+                  label="Логин"
+                  placeholder="anya"
+                  value={login}
+                  onChangeText={(value) => {
+                    setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
+                    clearError();
+                  }}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="username"
+                />
+              )}
+
+              <TextField
+                label="Пароль"
+                placeholder={mode === 'signin' ? 'Ваш пароль' : 'Минимум 6 символов'}
+                value={password}
+                onChangeText={(value) => {
+                  setPassword(value);
+                  clearError();
+                }}
+                secureTextEntry
+                autoCapitalize="none"
+                autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                onSubmitEditing={() => {
+                  if (mode === 'signin') void submit();
+                }}
+                returnKeyType={mode === 'signin' ? 'go' : 'next'}
+              />
+
+              {mode === 'signup' ? (
+                <TextField
+                  label="Повторите пароль"
+                  placeholder="Ещё раз"
+                  value={confirmPassword}
+                  onChangeText={(value) => {
+                    setConfirmPassword(value);
+                    clearError();
+                  }}
+                  secureTextEntry
+                  autoCapitalize="none"
+                  autoComplete="new-password"
+                  onSubmitEditing={() => void submit()}
+                  returnKeyType="go"
+                />
+              ) : null}
+
+              {errorBox}
+
+              <PrimaryButton
+                label={
+                  busy
+                    ? mode === 'signin'
+                      ? 'Входим…'
+                      : 'Создаём аккаунт…'
+                    : mode === 'signin'
+                      ? 'Войти'
+                      : 'Создать аккаунт'
+                }
+                icon={mode === 'signin' ? 'log-in-outline' : 'person-add-outline'}
+                variant="lime"
+                disabled={busy}
+                onPress={() => void submit()}
+              />
+
+              {mode === 'signin' ? (
+                <>
+                  <PrimaryButton
+                    label="Зарегистрироваться"
+                    icon="person-add-outline"
+                    variant="light"
+                    disabled={busy}
+                    onPress={() => switchMode('signup')}
+                  />
+                  <AppText variant="caption" color={palette.muted} style={styles.modeHint}>
+                    Нет аккаунта? Нажмите «Зарегистрироваться» — понадобятся имя, @username,
+                    логин и пароль.
+                  </AppText>
+                </>
+              ) : (
+                <>
+                  <PrimaryButton
+                    label="У меня уже есть аккаунт"
+                    icon="log-in-outline"
+                    variant="light"
+                    disabled={busy}
+                    onPress={() => switchMode('signin')}
+                  />
+                  <AppText variant="caption" color={palette.muted} style={styles.modeHint}>
+                    Логин нужен для входа и не показывается другим. Друзья находят вас по
+                    @username.
+                  </AppText>
+                </>
+              )}
+            </View>
+          )}
+
+          {!legacyMode && cloudMode && legacyAccount ? (
+            <Pressable
+              onPress={() => {
+                setLegacyOpen(true);
+                setError('');
+                setPassword('');
+                setConfirmPassword('');
+              }}
+              style={({ pressed }) => [styles.legacyLink, pressed && { opacity: 0.75 }]}>
+              <Ionicons name="shield-checkmark-outline" size={17} color={palette.ink} />
+              <View style={styles.legacyLinkText}>
+                <AppText variant="smallStrong">Сохранить старый аккаунт</AppText>
+                <AppText variant="caption" color={palette.muted} numberOfLines={1}>
+                  {legacyAccount.name} · {displayUsername(legacyAccount.username) || 'без username'}
                 </AppText>
               </View>
-            ) : null}
-
-            <PrimaryButton
-              label={
-                busy
-                  ? 'Подождите…'
-                  : mode === 'signin'
-                    ? 'Войти'
-                    : 'Создать аккаунт'
-              }
-              icon={mode === 'signin' ? 'log-in-outline' : 'person-add-outline'}
-              variant="lime"
-              disabled={busy}
-              onPress={() => void submit()}
-            />
-
-            <Pressable
-              onPress={() => switchMode(mode === 'signin' ? 'signup' : 'signin')}
-              style={({ pressed }) => [styles.modeLink, pressed && { opacity: 0.65 }]}>
-              <AppText variant="small" color={palette.muted}>
-                {mode === 'signin' ? 'Ещё нет аккаунта?' : 'Уже есть аккаунт?'}{' '}
-              </AppText>
-              <AppText variant="smallStrong">
-                {mode === 'signin' ? 'Создать' : 'Войти'}
-              </AppText>
+              <Ionicons name="arrow-forward" size={16} color={palette.ink} />
             </Pressable>
-          </View>
-          )}
+          ) : null}
 
           {!cloudMode && hasDemoAccount ? (
             <Pressable
@@ -314,22 +510,30 @@ export function AuthScreen() {
               <View style={styles.demoText}>
                 <AppText variant="bodyStrong">Посмотреть демо</AppText>
                 <AppText variant="caption" color={palette.muted}>
-                  {DEMO_PHONE_DISPLAY} · пароль {DEMO_PASSWORD}
+                  логин {DEMO_LOGIN} · пароль {DEMO_PASSWORD}
                 </AppText>
               </View>
               <Ionicons name="arrow-forward" size={17} color={palette.ink} />
             </Pressable>
           ) : null}
 
-          {!cloudMode ? (
+          {cloudMode ? (
+            <View style={styles.localNote}>
+              <Ionicons name="cloud-done-outline" size={14} color={palette.green} />
+              <AppText variant="caption" color={palette.muted} style={styles.localNoteText}>
+                Аккаунт синхронизируется между устройствами. При каждом запуске приложения
+                нужно войти заново по логину и паролю.
+              </AppText>
+            </View>
+          ) : (
             <View style={styles.localNote}>
               <Ionicons name="phone-portrait-outline" size={14} color={palette.muted} />
               <AppText variant="caption" color={palette.muted} style={styles.localNoteText}>
                 Локальный прототип: аккаунты и данные хранятся только на этом устройстве.
-                Настоящий вход по SMS и общий поиск людей появятся после подключения сервера.
+                Вход — по логину и паролю.
               </AppText>
             </View>
-          ) : null}
+          )}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -459,6 +663,41 @@ const createStyles = (palette: PaletteType) =>
       shadowOffset: { width: 0, height: 12 },
       elevation: 3,
     },
+    legacyCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 11,
+      backgroundColor: palette.surfaceMuted,
+      borderRadius: Radii.lg,
+      padding: 12,
+    },
+    legacyIcon: {
+      width: 40,
+      height: 40,
+      borderRadius: 13,
+      backgroundColor: palette.lime,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    legacyText: {
+      flex: 1,
+      gap: 1,
+    },
+    legacyLink: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 11,
+      backgroundColor: palette.surface,
+      borderRadius: Radii.lg,
+      borderWidth: 1,
+      borderColor: palette.line,
+      paddingHorizontal: 13,
+      paddingVertical: 11,
+    },
+    legacyLinkText: {
+      flex: 1,
+      gap: 1,
+    },
     errorBox: {
       flexDirection: 'row',
       alignItems: 'flex-start',
@@ -473,10 +712,14 @@ const createStyles = (palette: PaletteType) =>
       lineHeight: 17,
     },
     modeLink: {
-      flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
-      height: 30,
+      minHeight: 30,
+      paddingHorizontal: 8,
+    },
+    modeHint: {
+      textAlign: 'center',
+      lineHeight: 17,
     },
     demoCard: {
       flexDirection: 'row',

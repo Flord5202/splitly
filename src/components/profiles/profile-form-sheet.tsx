@@ -41,7 +41,7 @@ type ProfileFormSheetProps = {
   onOpenTrip?: (tripId: string) => void;
   onClose: () => void;
   onSubmit: (values: ProfileFormValues) => boolean;
-  /** Cloud accounts may leave the phone empty until email/phone sign-in exists. */
+  /** Phone is optional personal info and is not used to sign in. */
   phoneOptional?: boolean;
 };
 
@@ -53,7 +53,7 @@ function ProfileFormSheetContent({
   onOpenTrip,
   onClose,
   onSubmit,
-  phoneOptional = false,
+  phoneOptional = true,
 }: ProfileFormSheetProps) {
   const { palette, styles } = useThemedStyles(createStyles);
   const [name, setName] = useState(initial?.name ?? '');
@@ -105,7 +105,7 @@ function ProfileFormSheetContent({
       valid = false;
     }
     if (phoneOptional && normalizedPhone === '') {
-      // Phone is optional in cloud mode.
+      // Phone is optional; sign-in uses the separate login.
     } else if (!isValidPhone(normalizedPhone)) {
       setPhoneError('Введите номер телефона полностью.');
       valid = false;
@@ -357,7 +357,7 @@ function ProfileFormSheetContent({
         }}
         keyboardType="phone-pad"
         error={phoneError}
-        hint={phoneOptional && !phoneError ? 'Необязательно. Пригодится для входа по номеру.' : undefined}
+        hint={phoneOptional && !phoneError ? 'Необязательно. Не используется для входа.' : undefined}
       />
       <TextField
         label="Почта"

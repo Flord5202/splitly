@@ -6,6 +6,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const PENDING_KEY = '@splitbill/pending-ops';
 
+// Cloud accounts can be switched on the same device, so each profile keeps
+// its own unsent operations.
+const pendingKey = (ownerId?: string | null) =>
+  ownerId ? `${PENDING_KEY}:${ownerId}` : PENDING_KEY;
+
 export type PendingTripOp =
   | { kind: 'upsert' }
   | { kind: 'delete'; owner: boolean };
@@ -29,9 +34,9 @@ export const hasPendingOps = (ops: PendingOps) =>
   Object.keys(ops.trips).length > 0 ||
   Object.keys(ops.friendships).length > 0;
 
-export const loadPendingOps = async (): Promise<PendingOps> => {
+export const loadPendingOps = async (ownerId?: string | null): Promise<PendingOps> => {
   try {
-    const raw = await AsyncStorage.getItem(PENDING_KEY);
+    const raw = await AsyncStorage.getItem(pendingKey(ownerId));
     if (!raw) return emptyPendingOps();
     const parsed = JSON.parse(raw) as Partial<PendingOps>;
     return {
@@ -45,9 +50,9 @@ export const loadPendingOps = async (): Promise<PendingOps> => {
   }
 };
 
-export const savePendingOps = async (ops: PendingOps) => {
+export const savePendingOps = async (ops: PendingOps, ownerId?: string | null) => {
   try {
-    await AsyncStorage.setItem(PENDING_KEY, JSON.stringify(ops));
+    await AsyncStorage.setItem(pendingKey(ownerId), JSON.stringify(ops));
   } catch (error) {
     console.error('Ошибка сохранения очереди синхронизации', error);
   }

@@ -20,15 +20,16 @@ import {
   findProfileByLogin,
   generateInviteCode,
   hashPassword,
+  isValidLogin,
   isValidPhone,
   isValidUsername,
   loadBootstrap,
   loadCachedState,
+  normalizeLogin,
   normalizePhone,
   normalizeUsername,
   sameName,
   saveAllDetails,
-  saveCurrentProfileId,
   saveProfiles,
   saveTrips,
   verifyPassword,
@@ -36,21 +37,23 @@ import {
 import { avatarColor } from '@/constants/theme';
 import {
   CloudError,
+  clearCloudSession,
   collectProfileIds,
-  createCloudProfile,
   deleteTripRow,
   fetchFriendships,
   fetchMyTrips,
   fetchProfileById,
   fetchProfilesByIds,
   fetchTripById,
-  getSessionUserId,
+  getCurrentCloudUser,
   isCloudConfigured,
   isUuid,
   joinTripByCode,
   leaveTripRow,
+  loginCloudAccount,
   pushProfileRow,
   pushTripRow,
+  registerCloudAccount,
   removeFriendRow,
   respondFriendRequestRow,
   rowToDetails,
@@ -59,6 +62,7 @@ import {
   searchProfiles as searchProfilesCloud,
   sendFriendRequestRow,
   subscribeToCloud,
+  upgradeLegacyCloudAccount,
   type ProfileRow,
   type TripRow,
 } from '@/lib/cloud';
@@ -94,9 +98,8 @@ export type JoinResult = { ok: true; tripId: string } | { ok: false; error: stri
 export type SignUpInput = {
   name: string;
   username: string;
-  phone: string;
+  login: string;
   password: string;
-  email?: string;
 };
 
 export type ProfileUpdateInput = {
@@ -119,6 +122,8 @@ type AppStore = {
   currentProfile: Profile | null;
   hasDemoAccount: boolean;
   cloudMode: boolean;
+  /** Old cloud account on this device that still needs a login + password. */
+  legacyAccount: Profile | null;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
   syncError: string;
@@ -140,10 +145,10 @@ type AppStore = {
   removeFriend: (profileId: string) => void;
   searchProfiles: (query: string) => Promise<Profile[]>;
   joinTrip: (code: string) => Promise<JoinResult>;
-  onboardCloud: (name: string, username: string) => Promise<AuthResult>;
   signIn: (login: string, password: string) => Promise<AuthResult>;
   signUp: (input: SignUpInput) => Promise<AuthResult>;
-  signOut: () => void;
+  migrateLegacyAccount: (login: string, password: string) => Promise<AuthResult>;
+  signOut: () => Promise<void>;
 };
 
 const AppStoreContext = createContext<AppStore | null>(null);
@@ -159,6 +164,29 @@ const withId = (list: string[] | undefined, id: string) =>
 const withoutId = (list: string[] | undefined, id: string) =>
   (list ?? []).filter((item) => item !== id);
 
+type SignUpValidation =
+  | { ok: true; name: string; username: string; login: string }
+  | { ok: false; error: string };
+
+const validateSignUp = (input: SignUpInput): SignUpValidation => {
+  const name = input.name.trim();
+  const username = normalizeUsername(input.username);
+  const login = normalizeLogin(input.login);
+
+  if (name.length < 2) return { ok: false, error: 'Введите имя — хотя бы два символа.' };
+  if (name.length > 60) return { ok: false, error: 'Имя слишком длинное — до 60 символов.' };
+  if (!isValidLogin(login)) {
+    return { ok: false, error: 'Логин: 3–30 символов, латиница, цифры и «_».' };
+  }
+  if (!isValidUsername(username)) {
+    return { ok: false, error: 'Username: 3–20 символов, латиница, цифры и «_».' };
+  }
+  if (input.password.length < 6) {
+    return { ok: false, error: 'Пароль должен быть не короче 6 символов.' };
+  }
+  return { ok: true, name, username, login };
+};
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [trips, setTrips] = useState<Trip[]>([]);
@@ -166,6 +194,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [currentProfileId, setCurrentProfileId] = useState<string | null>(null);
   const [hasDemoAccount, setHasDemoAccount] = useState(false);
+  const [legacyAccount, setLegacyAccount] = useState<Profile | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(
     isCloudConfigured ? 'syncing' : 'local',
   );
@@ -279,7 +308,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       if (changed) {
         pendingRef.current = next;
-        void savePendingOps(next);
+        void savePendingOps(next, uidRef.current);
       }
     },
     [],
@@ -645,6 +674,76 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  /**
+   * Loads the cache and pending queue of a freshly authenticated cloud account,
+   * then starts realtime and sync. Shared AsyncStorage keys are filtered to the
+   * account that just signed in so another profile's cache cannot leak in.
+   */
+  const activateCloudAccount = useCallback(
+    async (profile: Profile, userId: string) => {
+      unsubscribeRealtimeRef.current?.();
+      unsubscribeRealtimeRef.current = null;
+      syncingRef.current = false;
+      syncAgainRef.current = false;
+      uidRef.current = userId;
+      setSyncError('');
+      setLastSyncedAt(null);
+      setHasDemoAccount(false);
+      setLegacyAccount(null);
+
+      const [cached, pending] = await Promise.all([
+        loadCachedState(),
+        loadPendingOps(userId),
+      ]);
+      if (uidRef.current !== userId) return;
+
+      pendingRef.current = pending;
+
+      const cachedTrips = cached.trips.filter((trip) => {
+        if (trip.ownerId === userId) return true;
+        const tripDetails = cached.details[trip.id];
+        return Boolean(tripDetails?.participants.includes(userId));
+      });
+      const cachedDetails: AllDetails = {};
+      cachedTrips.forEach((trip) => {
+        cachedDetails[trip.id] = cached.details[trip.id] ?? emptyDetails();
+      });
+
+      const cachedMe = cached.profiles.find((item) => item.id === userId);
+      const me: Profile = {
+        ...profile,
+        friendIds: cachedMe?.friendIds ?? [],
+        incomingRequestIds: cachedMe?.incomingRequestIds ?? [],
+        outgoingRequestIds: cachedMe?.outgoingRequestIds ?? [],
+      };
+      const referenced = new Set<string>();
+      cachedTrips.forEach((trip) => {
+        collectProfileIds(cachedDetails[trip.id]).forEach((id) => referenced.add(id));
+      });
+      [me.friendIds, me.incomingRequestIds, me.outgoingRequestIds].forEach((ids) => {
+        (ids ?? []).forEach((id) => referenced.add(id));
+      });
+      const cachedProfiles = [
+        me,
+        ...cached.profiles.filter((item) => item.id !== userId && referenced.has(item.id)),
+      ];
+
+      tripsRef.current = cachedTrips;
+      detailsRef.current = cachedDetails;
+      profilesRef.current = cachedProfiles;
+      setTrips(cachedTrips);
+      setDetails(cachedDetails);
+      setProfiles(cachedProfiles);
+      setCurrentProfileId(userId);
+      setStatus('syncing');
+      setHydrated(true);
+
+      startRealtime(userId);
+      void runSyncRef.current();
+    },
+    [setStatus, startRealtime],
+  );
+
   // --- Hydration ---
 
   useEffect(() => {
@@ -665,51 +764,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     const hydrateCloud = async () => {
-      const uid = await getSessionUserId();
-      if (!uid) {
-        // No anonymous session yet: onboarding will create one on submit.
+      const user = await getCurrentCloudUser();
+      if (cancelled) return;
+      if (!user) {
         if (!cancelled) setHydrated(true);
         return;
       }
-      uidRef.current = uid;
-
-      const [cached, pending] = await Promise.all([loadCachedState(), loadPendingOps()]);
-      pendingRef.current = pending;
-
-      let profile = cached.profiles.find((item) => item.id === uid) ?? null;
-      let cachedProfiles = cached.profiles;
-      if (!profile) {
-        // Cache was cleared or sign-up was interrupted: try the server profile.
-        try {
-          const remote = await fetchProfileById(uid);
-          if (remote) {
-            profile = remote;
-            cachedProfiles = [remote];
-          }
-        } catch (error) {
-          console.warn('[Splitly] не удалось загрузить профиль', error);
-        }
-      }
-
-      if (cancelled) return;
-      if (!profile) {
-        uidRef.current = null;
-        setHydrated(true);
+      if (!user.isAnonymous) {
+        // A previous sign-in must not be restored on launch: drop it and show
+        // the login screen. The user signs in again every time.
+        await clearCloudSession('local');
+        if (!cancelled) setHydrated(true);
         return;
       }
 
-      const hasCache = cached.profiles.some((item) => item.id === uid);
-      tripsRef.current = hasCache ? cached.trips : [];
-      detailsRef.current = hasCache ? cached.details : {};
-      profilesRef.current = cachedProfiles;
-      setTrips(tripsRef.current);
-      setDetails(detailsRef.current);
-      setProfiles(cachedProfiles);
-      setCurrentProfileId(uid);
-      setHydrated(true);
+      // Anonymous accounts from older builds are not signed in automatically.
+      // Keep the Supabase session around so the user can protect the account
+      // with a login + password on the auth screen without losing its data.
+      const cached = await loadCachedState();
+      let profile = cached.profiles.find((item) => item.id === user.id) ?? null;
+      let checkedServer = false;
+      if (!profile) {
+        try {
+          profile = await fetchProfileById(user.id);
+          checkedServer = true;
+        } catch (error) {
+          console.warn('[Splitly] не удалось загрузить старый профиль', error);
+        }
+      }
+      if (cancelled) return;
 
-      startRealtime(uid);
-      void runSyncRef.current();
+      if (profile) {
+        setLegacyAccount(profile);
+      } else if (checkedServer) {
+        // The server confirmed there is no profile for this anonymous user.
+        await clearCloudSession('local');
+      }
+      setHydrated(true);
     };
 
     const hydrate = async () => {
@@ -766,22 +857,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Local cache persistence (works in both local and cloud mode).
+  // Local cache persistence. In cloud mode only the signed-in account writes
+  // the cache; on the login screen the previous cache is left untouched.
+  const canPersist = hydrated && (!isCloudConfigured || Boolean(currentProfileId));
   useEffect(() => {
-    if (hydrated) void saveTrips(trips);
-  }, [trips, hydrated]);
+    if (canPersist) void saveTrips(trips);
+  }, [trips, canPersist]);
 
   useEffect(() => {
-    if (hydrated) void saveAllDetails(details);
-  }, [details, hydrated]);
+    if (canPersist) void saveAllDetails(details);
+  }, [details, canPersist]);
 
   useEffect(() => {
-    if (hydrated) void saveProfiles(profiles);
-  }, [profiles, hydrated]);
-
-  useEffect(() => {
-    if (hydrated) void saveCurrentProfileId(currentProfileId);
-  }, [currentProfileId, hydrated]);
+    if (canPersist) void saveProfiles(profiles);
+  }, [profiles, canPersist]);
 
   const currentProfile = useMemo(
     () => profiles.find((profile) => profile.id === currentProfileId) ?? null,
@@ -796,7 +885,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...pendingRef.current,
       trips: { ...pendingRef.current.trips, [tripId]: op },
     };
-    void savePendingOps(pendingRef.current);
+    void savePendingOps(pendingRef.current, uidRef.current);
     void runSyncRef.current();
   }, []);
 
@@ -808,7 +897,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const markProfile = useCallback(() => {
     if (!isCloudConfigured || !uidRef.current) return;
     pendingRef.current = { ...pendingRef.current, profile: {} };
-    void savePendingOps(pendingRef.current);
+    void savePendingOps(pendingRef.current, uidRef.current);
     void runSyncRef.current();
   }, []);
 
@@ -818,7 +907,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...pendingRef.current,
       friendships: { ...pendingRef.current.friendships, [friendId]: { op } },
     };
-    void savePendingOps(pendingRef.current);
+    void savePendingOps(pendingRef.current, uidRef.current);
     void runSyncRef.current();
   }, []);
 
@@ -1051,8 +1140,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
       if (!isValidUsername(username)) return false;
-      // Cloud accounts start without a phone number; it stays optional there.
-      if (!(isCloudConfigured && phone === '') && !isValidPhone(phone)) return false;
+      // Phone is optional personal info and is no longer used to sign in.
+      if (phone !== '' && !isValidPhone(phone)) return false;
       if (
         profilesRef.current.some(
           (profile) =>
@@ -1252,72 +1341,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // --- Cloud onboarding and joining ---
-
-  const onboardCloud = useCallback(
-    async (rawName: string, rawUsername: string): Promise<AuthResult> => {
-      if (!isCloudConfigured) {
-        return { ok: false, error: 'Облачная синхронизация не настроена.' };
-      }
-      const name = rawName.trim();
-      const username = normalizeUsername(rawUsername);
-
-      if (name.length < 2) {
-        return { ok: false, error: 'Введите имя — хотя бы два символа.' };
-      }
-      if (name.length > 60) {
-        return { ok: false, error: 'Имя слишком длинное — до 60 символов.' };
-      }
-      if (!isValidUsername(username)) {
-        return { ok: false, error: 'Username: 3–20 символов, латиница, цифры и «_».' };
-      }
-
-      try {
-        const { profile, userId } = await createCloudProfile(name, username);
-        uidRef.current = userId;
-
-        // Cloud accounts start clean: demo data from local mode is not uploaded.
-        const pending: PendingOps = { profile: {}, trips: {}, friendships: {} };
-        pendingRef.current = pending;
-        updateTrips(() => []);
-        updateDetails(() => ({}));
-        updateProfiles(() => [profile]);
-        setCurrentProfileId(profile.id);
-        setHasDemoAccount(false);
-        setSyncError('');
-        await Promise.all([
-          saveTrips([]),
-          saveAllDetails({}),
-          saveProfiles([profile]),
-          saveCurrentProfileId(profile.id),
-          savePendingOps(pending),
-        ]);
-
-        startRealtime(userId);
-        void runSyncRef.current();
-        return { ok: true };
-      } catch (error) {
-        if (error instanceof CloudError) {
-          if (error.code === 'username_taken') return { ok: false, error: error.message };
-          if (error.code === 'network') {
-            return {
-              ok: false,
-              error: 'Нет соединения с сервером. Проверьте интернет и попробуйте снова.',
-            };
-          }
-          if (error.code === 'auth') {
-            return {
-              ok: false,
-              error: 'Не удалось создать аккаунт. Проверьте, что в Supabase включён вход Anonymous sign-ins.',
-            };
-          }
-          return { ok: false, error: error.message };
-        }
-        return { ok: false, error: 'Не удалось создать профиль. Попробуйте ещё раз.' };
-      }
-    },
-    [startRealtime, updateDetails, updateProfiles, updateTrips],
-  );
+  // --- Cloud joining ---
 
   const joinTrip = useCallback(
     async (rawCode: string): Promise<JoinResult> => {
@@ -1325,7 +1349,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Присоединение по коду работает только с облачной синхронизацией.' };
       }
       if (!uidRef.current) {
-        return { ok: false, error: 'Сначала создайте профиль.' };
+        return { ok: false, error: 'Сначала войдите в аккаунт.' };
       }
       try {
         const remote = await joinTripByCode(rawCode);
@@ -1347,19 +1371,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [ensureProfilesForDetails, updateDetails, updateTrips],
   );
 
-  // --- Local prototype auth (used only without cloud configuration) ---
+  // --- Auth (shared by local and cloud mode) ---
 
   const signIn = useCallback(
-    async (login: string, password: string): Promise<AuthResult> => {
+    async (rawLogin: string, password: string): Promise<AuthResult> => {
+      const login = normalizeLogin(rawLogin);
+      if (!login) return { ok: false, error: 'Введите логин.' };
+      if (!password) return { ok: false, error: 'Введите пароль.' };
+
       if (isCloudConfigured) {
-        return { ok: false, error: 'Вход по паролю доступен только в локальном режиме.' };
+        try {
+          const { profile, userId } = await loginCloudAccount(login, password);
+          await activateCloudAccount(profile, userId);
+          return { ok: true };
+        } catch (error) {
+          if (error instanceof CloudError) return { ok: false, error: error.message };
+          return { ok: false, error: 'Не удалось войти. Попробуйте ещё раз.' };
+        }
       }
+
       const profile = findProfileByLogin(profilesRef.current, login);
       if (!profile) {
-        return {
-          ok: false,
-          error: 'Аккаунт не найден. Проверьте телефон или @username.',
-        };
+        return { ok: false, error: 'Аккаунт с таким логином не найден.' };
       }
       if (!(await verifyPassword(profile, password))) {
         return { ok: false, error: 'Неверный пароль. Попробуйте ещё раз.' };
@@ -1367,45 +1400,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCurrentProfileId(profile.id);
       return { ok: true };
     },
-    [],
+    [activateCloudAccount],
   );
 
   const signUp = useCallback(
     async (input: SignUpInput): Promise<AuthResult> => {
-      if (isCloudConfigured) {
-        return { ok: false, error: 'В облачном режиме используйте создание профиля.' };
-      }
-      const existing = profilesRef.current;
-      const name = input.name.trim();
-      const username = normalizeUsername(input.username);
-      const phone = normalizePhone(input.phone);
+      const validated = validateSignUp(input);
+      if (!validated.ok) return { ok: false, error: validated.error };
+      const { name, username, login } = validated;
 
-      if (name.length < 2) {
-        return { ok: false, error: 'Введите имя — хотя бы два символа.' };
+      if (isCloudConfigured) {
+        try {
+          const { profile, userId } = await registerCloudAccount({
+            name,
+            username,
+            login,
+            password: input.password,
+          });
+          await activateCloudAccount(profile, userId);
+          return { ok: true };
+        } catch (error) {
+          if (error instanceof CloudError) return { ok: false, error: error.message };
+          return { ok: false, error: 'Не удалось создать аккаунт. Попробуйте ещё раз.' };
+        }
+      }
+
+      const existing = profilesRef.current;
+      if (existing.some((profile) => profile.login && normalizeLogin(profile.login) === login)) {
+        return { ok: false, error: `Логин «${login}» уже занят. Придумайте другой.` };
+      }
+      if (existing.some((profile) => normalizeUsername(profile.username ?? '') === username)) {
+        return { ok: false, error: `@${username} уже занят. Попробуйте другой.` };
       }
       if (existing.some((profile) => sameName(profile.name, name))) {
         return {
           ok: false,
           error: 'На этом устройстве уже есть аккаунт с таким именем. Добавьте фамилию.',
         };
-      }
-      if (!isValidUsername(username)) {
-        return {
-          ok: false,
-          error: 'Username: 3–20 символов, латиница, цифры и «_».',
-        };
-      }
-      if (existing.some((profile) => normalizeUsername(profile.username ?? '') === username)) {
-        return { ok: false, error: `@${username} уже занят. Попробуйте другой.` };
-      }
-      if (!isValidPhone(phone)) {
-        return { ok: false, error: 'Введите номер телефона полностью.' };
-      }
-      if (existing.some((profile) => profile.phone === phone)) {
-        return { ok: false, error: 'Этот номер уже привязан к другому аккаунту.' };
-      }
-      if (input.password.length < 6) {
-        return { ok: false, error: 'Пароль должен быть не короче 6 символов.' };
       }
 
       const passwordSalt = createSalt();
@@ -1414,10 +1445,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         id: makeId('profile'),
         name,
         username,
-        phone,
+        login,
         passwordHash,
         passwordSalt,
-        email: input.email?.trim() || undefined,
         color: avatarColor(name),
         friendIds: [],
         createdAt: Date.now(),
@@ -1427,13 +1457,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCurrentProfileId(profile.id);
       return { ok: true };
     },
-    [updateProfiles],
+    [activateCloudAccount, updateProfiles],
   );
 
-  const signOut = useCallback(() => {
-    if (isCloudConfigured) return;
+  /** One-time upgrade of an anonymous cloud account from an older build. */
+  const migrateLegacyAccount = useCallback(
+    async (rawLogin: string, password: string): Promise<AuthResult> => {
+      if (!isCloudConfigured) {
+        return { ok: false, error: 'Старый облачный аккаунт не найден.' };
+      }
+      const login = normalizeLogin(rawLogin);
+      if (!isValidLogin(login)) {
+        return { ok: false, error: 'Логин: 3–30 символов, латиница, цифры и «_».' };
+      }
+      if (password.length < 6) {
+        return { ok: false, error: 'Пароль должен быть не короче 6 символов.' };
+      }
+      try {
+        const { profile, userId } = await upgradeLegacyCloudAccount(login, password);
+        await activateCloudAccount(profile, userId);
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof CloudError) return { ok: false, error: error.message };
+        return {
+          ok: false,
+          error: 'Не удалось сохранить старый аккаунт. Попробуйте ещё раз.',
+        };
+      }
+    },
+    [activateCloudAccount],
+  );
+
+  const signOut = useCallback(async (): Promise<void> => {
+    if (!isCloudConfigured) {
+      setCurrentProfileId(null);
+      return;
+    }
+
+    unsubscribeRealtimeRef.current?.();
+    unsubscribeRealtimeRef.current = null;
+    uidRef.current = null;
+    pendingRef.current = emptyPendingOps();
+    syncingRef.current = false;
+    syncAgainRef.current = false;
+    tripsRef.current = [];
+    detailsRef.current = {};
+    profilesRef.current = [];
+    setTrips([]);
+    setDetails({});
+    setProfiles([]);
     setCurrentProfileId(null);
-  }, []);
+    setLegacyAccount(null);
+    setSyncError('');
+    setLastSyncedAt(null);
+    setStatus('syncing');
+    await clearCloudSession('local');
+  }, [setStatus]);
 
   const value = useMemo<AppStore>(
     () => ({
@@ -1445,6 +1524,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       currentProfile,
       hasDemoAccount,
       cloudMode: isCloudConfigured,
+      legacyAccount,
       syncStatus,
       lastSyncedAt,
       syncError,
@@ -1464,9 +1544,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       removeFriend,
       searchProfiles,
       joinTrip,
-      onboardCloud,
       signIn,
       signUp,
+      migrateLegacyAccount,
       signOut,
     }),
     [
@@ -1477,6 +1557,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       currentProfileId,
       currentProfile,
       hasDemoAccount,
+      legacyAccount,
       syncStatus,
       lastSyncedAt,
       syncError,
@@ -1496,9 +1577,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       removeFriend,
       searchProfiles,
       joinTrip,
-      onboardCloud,
       signIn,
       signUp,
+      migrateLegacyAccount,
       signOut,
     ],
   );

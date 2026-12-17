@@ -156,19 +156,15 @@ export default function ProfilesScreen() {
             <AppText style={styles.brandName}>splitly</AppText>
           </View>
 
-          {cloudMode ? (
-            <View style={styles.topSpacer} />
-          ) : (
-            <IconButton
-              icon="log-out-outline"
-              onPress={() => setSignOutVisible(true)}
-              size={42}
-              iconSize={20}
-              backgroundColor={palette.surface}
-              style={styles.signOutIcon}
-              accessibilityLabel="Выйти из аккаунта"
-            />
-          )}
+          <IconButton
+            icon="log-out-outline"
+            onPress={() => setSignOutVisible(true)}
+            size={42}
+            iconSize={20}
+            backgroundColor={palette.surface}
+            style={styles.signOutIcon}
+            accessibilityLabel="Выйти из аккаунта"
+          />
         </View>
 
         <View style={styles.titleBlock}>
@@ -205,7 +201,9 @@ export default function ProfilesScreen() {
                       {displayUsername(currentProfile.username) || 'без username'}
                     </AppText>
                     <AppText variant="caption" color="rgba(255,255,255,0.4)">
-                      {formatPhone(currentProfile.phone) || 'телефон не указан'}
+                      {currentProfile.login
+                        ? `логин: ${currentProfile.login}`
+                        : formatPhone(currentProfile.phone) || 'логин не указан'}
                     </AppText>
                     <View style={styles.meBadge}>
                       <Ionicons name="checkmark-circle" size={12} color={palette.onAccent} />
@@ -481,7 +479,7 @@ export default function ProfilesScreen() {
             </AppText>
             <AppText variant="caption" color={palette.muted} style={styles.infoCaption}>
               {!cloudMode
-                ? 'Аккаунты, друзья и поездки хранятся на этом устройстве. Настоящий вход по SMS и общий поиск людей появятся после подключения сервера.'
+                ? 'Аккаунты, друзья и поездки хранятся на этом устройстве. Вход выполняется по логину и паролю.'
                 : syncStatus === 'offline'
                   ? 'Нет связи. Поездки, друзья и профиль сохранены на устройстве и отправятся в облако, когда появится интернет.'
                   : syncStatus === 'syncing'
@@ -494,8 +492,8 @@ export default function ProfilesScreen() {
             </AppText>
             {cloudMode ? (
               <AppText variant="caption" color={palette.muted} style={styles.infoCaption}>
-                Аккаунт привязан к этому устройству. Вход по email добавим позже — тогда же
-                появится и выход из аккаунта.
+                Вход выполняется по логину и паролю. При каждом запуске приложения нужно
+                войти снова.
               </AppText>
             ) : null}
             {cloudMode && syncError ? (
@@ -506,22 +504,20 @@ export default function ProfilesScreen() {
           </View>
         </Card>
 
-        {!cloudMode ? (
-          <PrimaryButton
-            label="Выйти из аккаунта"
-            icon="log-out-outline"
-            variant="light"
-            style={styles.signOutButton}
-            onPress={() => setSignOutVisible(true)}
-          />
-        ) : null}
+        <PrimaryButton
+          label="Выйти из аккаунта"
+          icon="log-out-outline"
+          variant="light"
+          style={styles.signOutButton}
+          onPress={() => setSignOutVisible(true)}
+        />
       </Screen>
 
       <ProfileFormSheet
         visible={formVisible}
         initial={currentProfile}
         profiles={profiles}
-        phoneOptional={cloudMode}
+        phoneOptional
         trips={currentProfile ? (tripsByProfile.get(currentProfile.id) ?? []) : []}
         onOpenTrip={(tripId) => {
           setFormVisible(false);
@@ -560,13 +556,17 @@ export default function ProfilesScreen() {
       <ConfirmDialog
         visible={signOutVisible}
         title="Выйти из аккаунта?"
-        message="Поездки и друзья останутся на устройстве. Чтобы вернуться, войдите снова по телефону и паролю."
+        message={
+          cloudMode
+            ? 'Поездки и друзья останутся в облаке. Чтобы вернуться, войдите снова по логину и паролю.'
+            : 'Поездки и друзья останутся на устройстве. Чтобы вернуться, войдите снова по логину и паролю.'
+        }
         confirmLabel="Выйти"
         destructive={false}
         onCancel={() => setSignOutVisible(false)}
         onConfirm={() => {
           setSignOutVisible(false);
-          signOut();
+          void signOut();
         }}
       />
     </>

@@ -1,6 +1,8 @@
 -- Splitly cloud schema for Supabase.
 -- Run this file once in a fresh project: SQL Editor -> New query -> paste -> Run.
--- Anonymous sign-ins must be enabled: Authentication -> Sign In / Providers -> Anonymous sign-ins.
+-- Supabase Auth: enable the Email provider and turn OFF "Confirm email"
+-- (Authentication -> Sign In / Providers -> Email). The app maps the user's login
+-- to a synthetic email address, so no real email is ever sent or required.
 
 create extension if not exists pgcrypto;
 
@@ -12,6 +14,7 @@ create extension if not exists pgcrypto;
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   username text not null unique,
+  login text,
   name text not null,
   color text not null default '#D8F26B',
   avatar_uri text,
@@ -22,6 +25,30 @@ create table if not exists public.profiles (
   constraint profiles_username_format check (username ~ '^[a-z0-9_]{3,20}$'),
   constraint profiles_name_length check (char_length(trim(name)) between 2 and 60)
 );
+
+-- Login is separate from @username and used only for sign-in. Older profiles
+-- created before password login have login = null until they are upgraded.
+alter table public.profiles
+  add column if not exists login text;
+
+do $$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conname = 'profiles_login_format'
+       and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_login_format
+      check (login is null or login ~ '^[a-z0-9_]{3,30}$');
+  end if;
+end;
+$$;
+
+create unique index if not exists profiles_login_unique_idx
+  on public.profiles (lower(login))
+  where login is not null;
 
 -- Trips are shared documents. `details` holds participants and expenses as JSON:
 -- { "participants": [profileId, ...], "expenses": [{ id, payer, participants, ... }] }
@@ -150,6 +177,40 @@ create trigger on_trip_created
   after insert on public.trips
   for each row execute function public.handle_new_trip();
 
+-- New password accounts get their profile in the same transaction as the auth
+-- user. If the login or @username is already taken, this insert fails and the
+-- signup is rolled back, so no orphan auth users are left behind.
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_username text := lower(trim(coalesce(new.raw_user_meta_data ->> 'username', '')));
+  v_name text := trim(coalesce(new.raw_user_meta_data ->> 'name', ''));
+  v_login text := lower(trim(coalesce(new.raw_user_meta_data ->> 'login', '')));
+  v_color text := coalesce(nullif(new.raw_user_meta_data ->> 'color', ''), '#D8F26B');
+begin
+  -- Users without registration metadata (for example old anonymous sessions)
+  -- keep their existing profile and are not touched by this trigger.
+  if v_username = '' or v_name = '' or v_login = '' then
+    return new;
+  end if;
+  if v_color !~ '^#[0-9A-Fa-f]{6}$' then
+    v_color := '#D8F26B';
+  end if;
+  insert into public.profiles (id, name, username, login, color)
+  values (new.id, v_name, v_username, v_login, v_color);
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
 -- Join a trip by its invite code. Returns the trip row.
 create or replace function public.join_trip(p_code text)
 returns setof public.trips
@@ -233,6 +294,33 @@ as $$
      (lower(p.username) = lower(trim(leading '@' from trim(p_query)))) desc,
      p.username
    limit 20;
+$$;
+
+-- Pre-flight check for the registration form. Callable before the user has a
+-- session. Returns 'login_taken', 'username_taken' or 'ok'.
+create or replace function public.check_registration_availability(p_login text, p_username text)
+returns text
+language plpgsql
+security definer
+set search_path = public
+stable
+as $$
+declare
+  v_login text := lower(trim(coalesce(p_login, '')));
+  v_username text := lower(trim(leading '@' from trim(coalesce(p_username, ''))));
+begin
+  if v_login <> '' and exists (
+    select 1 from public.profiles p where lower(p.login) = v_login
+  ) then
+    return 'login_taken';
+  end if;
+  if v_username <> '' and exists (
+    select 1 from public.profiles p where lower(p.username) = v_username
+  ) then
+    return 'username_taken';
+  end if;
+  return 'ok';
+end;
 $$;
 
 -- Send a friend request. Returns 'pending' or 'accepted' (when the other person
@@ -419,7 +507,7 @@ create trigger trips_touch_updated_at
 -- Table privileges are not granted automatically in every project. Access for
 -- signed-in users (including anonymous ones) is still limited by RLS below.
 -- `anon` gets nothing: every request requires a session.
-grant usage on schema public to authenticated;
+grant usage on schema public to anon, authenticated;
 revoke all on public.profiles from anon;
 revoke all on public.trips from anon;
 revoke all on public.trip_members from anon;
@@ -534,6 +622,10 @@ grant execute on function public.join_trip(text) to authenticated;
 revoke all on function public.search_profiles(text) from public;
 revoke all on function public.search_profiles(text) from anon;
 grant execute on function public.search_profiles(text) to authenticated;
+
+-- Needed on the registration screen before the user has a session.
+revoke all on function public.check_registration_availability(text, text) from public;
+grant execute on function public.check_registration_availability(text, text) to anon, authenticated;
 
 revoke all on function public.send_friend_request(uuid) from public;
 revoke all on function public.send_friend_request(uuid) from anon;
