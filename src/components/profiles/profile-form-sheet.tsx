@@ -326,7 +326,7 @@ function ProfileFormSheetContent({
 
       <TextField
         label="Имя"
-        placeholder="Например, Аня"
+        placeholder="Как вас зовут"
         value={name}
         onChangeText={(value) => {
           setName(value);
@@ -361,12 +361,13 @@ function ProfileFormSheetContent({
       />
       <TextField
         label="Почта"
-        placeholder="anya@example.com"
+        placeholder="Можно указать позже"
         value={email}
         onChangeText={setEmail}
         keyboardType="email-address"
         autoCapitalize="none"
         autoCorrect={false}
+        hint="Необязательно. Не используется для входа."
       />
 
       {saveError ? (
