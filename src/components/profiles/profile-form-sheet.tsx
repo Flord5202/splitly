@@ -336,7 +336,7 @@ function ProfileFormSheetContent({
       />
       <TextField
         label="Username"
-        placeholder="anya_travels"
+        placeholder="Username для поиска"
         value={username}
         onChangeText={(value) => {
           setUsername(value.replace(/^@+/, '').toLocaleLowerCase('en-US'));
@@ -345,7 +345,7 @@ function ProfileFormSheetContent({
         autoCapitalize="none"
         autoCorrect={false}
         error={usernameError}
-        hint={usernameError ? undefined : 'Друзья найдут вас по @username.'}
+        hint={usernameError ? undefined : 'По нему вас будут искать друзья.'}
       />
       <TextField
         label="Телефон"

@@ -276,7 +276,7 @@ export function AuthScreen() {
 
               <TextField
                 label="Логин"
-                placeholder="anya"
+                placeholder="Придумайте логин для входа"
                 value={login}
                 onChangeText={(value) => {
                   setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
@@ -285,7 +285,7 @@ export function AuthScreen() {
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="username"
-                hint="3–30 символов: латиница, цифры и «_». Логин нужен только для входа."
+                hint="3–30 символов: латиница, цифры и «_». По нему вы будете входить в аккаунт."
               />
               <TextField
                 label="Пароль"
@@ -356,7 +356,7 @@ export function AuthScreen() {
                   />
                   <TextField
                     label="Username"
-                    placeholder="anya_travels"
+                    placeholder="Username для поиска"
                     value={username}
                     onChangeText={(value) => {
                       setUsername(value.replace(/^@+/, '').toLocaleLowerCase('en-US'));
@@ -364,11 +364,11 @@ export function AuthScreen() {
                     }}
                     autoCapitalize="none"
                     autoCorrect={false}
-                    hint="3–20 символов: латиница, цифры и «_». Друзья найдут вас по @username."
+                    hint="3–20 символов: латиница, цифры и «_». По нему вас будут искать друзья."
                   />
                   <TextField
                     label="Логин"
-                    placeholder="anya"
+                    placeholder="Придумайте логин для входа"
                     value={login}
                     onChangeText={(value) => {
                       setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
@@ -383,7 +383,7 @@ export function AuthScreen() {
               ) : (
                 <TextField
                   label="Логин"
-                  placeholder="anya"
+                  placeholder="Логин для входа"
                   value={login}
                   onChangeText={(value) => {
                     setLogin(value.replace(/\s+/g, '').toLocaleLowerCase('en-US'));
@@ -392,6 +392,7 @@ export function AuthScreen() {
                   autoCapitalize="none"
                   autoCorrect={false}
                   autoComplete="username"
+                  hint="Логин, который вы указали при регистрации."
                 />
               )}
 
@@ -457,8 +458,8 @@ export function AuthScreen() {
                     onPress={() => switchMode('signup')}
                   />
                   <AppText variant="caption" color={palette.muted} style={styles.modeHint}>
-                    Нет аккаунта? Нажмите «Зарегистрироваться» — понадобятся имя, @username,
-                    логин и пароль.
+                    Нет аккаунта? Нажмите «Зарегистрироваться» — понадобятся имя, @username
+                    для поиска, логин для входа и пароль.
                   </AppText>
                 </>
               ) : (
@@ -471,8 +472,8 @@ export function AuthScreen() {
                     onPress={() => switchMode('signin')}
                   />
                   <AppText variant="caption" color={palette.muted} style={styles.modeHint}>
-                    Логин нужен для входа и не показывается другим. Друзья находят вас по
-                    @username.
+                    Логин нужен для входа и не показывается другим. Username — для поиска:
+                    по нему вас найдут друзья.
                   </AppText>
                 </>
               )}
